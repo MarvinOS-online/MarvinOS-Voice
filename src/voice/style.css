@@ -1,0 +1,15 @@
+.voice-action {
+  min-height: 52px;
+}
+
+.voice-level {
+  min-height: 10px;
+}
+
+.transcript {
+  font-size: 1.05rem;
+}
+
+.recording-status {
+  color: @destructive_color;
+}

@@ -1,0 +1,9 @@
+MarvinOS Voice
+Copyright 2026 MarvinOS
+
+This package is licensed under the GNU Affero General Public License v3.
+See /usr/share/doc/marvinos-voice/copyright.
+
+The microphone and speaker icons under
+/usr/lib/marvinos-voice/voice/icons/hicolor/scalable/devices/ are from the
+Adwaita icon theme and are licensed under the GNU LGPL, version 3.
