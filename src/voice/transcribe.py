@@ -38,6 +38,19 @@ class Transcriber:
 
         threading.Thread(target=work, name="voice-transcribe", daemon=True).start()
 
+    def preview(self, wav_bytes: bytes, language: str, on_done) -> None:
+        """Transcribe a live snapshot. Errors stay quiet so Listen can continue."""
+
+        def work() -> None:
+            try:
+                text = self._preview(wav_bytes, language or None)
+                _deliver_preview(on_done, text, None)
+            except Exception as exc:
+                log.info("live preview failed: %s", exc)
+                _deliver_preview(on_done, "", str(exc))
+
+        threading.Thread(target=work, name="voice-preview", daemon=True).start()
+
     def _run(self, path: str, language: str | None) -> tuple[str, str | None]:
         ready, detail = whisper_ready()
         if not ready:
@@ -48,6 +61,12 @@ class Transcriber:
         client = desktop_client()
         text = _transcribe_bytes(client, payload, language)
         return text, language
+
+    def _preview(self, wav_bytes: bytes, language: str | None) -> str:
+        if not wav_bytes:
+            return ""
+        client = desktop_client()
+        return _transcribe_bytes(client, wav_bytes, language)
 
 
 def _transcribe_bytes(client, audio: bytes, language: str | None) -> str:
@@ -106,6 +125,14 @@ def _reject_clipped(audio) -> None:
 def _deliver(on_done, text: str, detected: str | None, error: str | None) -> None:
     def finish() -> bool:
         on_done(text, detected, error)
+        return False
+
+    GLib.idle_add(finish)
+
+
+def _deliver_preview(on_done, text: str, error: str | None) -> None:
+    def finish() -> bool:
+        on_done(text, error)
         return False
 
     GLib.idle_add(finish)

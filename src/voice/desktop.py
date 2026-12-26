@@ -1,10 +1,13 @@
-"""Load MarvinOS desktop speech helpers and current Chat/Files prefs."""
+"""Load MarvinOS desktop helpers and current Chat/Files prefs."""
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 _HELPER_NAMES = ("config.py", "net.py", "voice_tts.py", "voice_prefs.py")
 
@@ -26,7 +29,7 @@ def ensure_desktop_helpers() -> Path:
             return directory
     raise RuntimeError(
         "MarvinOS desktop helpers are missing. Install marvinos-desktop "
-        "2026.12.25.0143 or newer, then run marvinos-setup."
+        "2026.12.25.0231 or newer, then run marvinos-setup."
     )
 
 
@@ -44,10 +47,56 @@ def desktop_client():
     return Client.from_config(load_desktop_config())
 
 
+def llm_health(role: str = "text") -> dict[str, Any]:
+    client = desktop_client()
+    if hasattr(client, "llm_health"):
+        health = client.llm_health(role)
+        return health if isinstance(health, dict) else {}
+    health = client.request("GET", "/file-api/llm/health", query={"role": role}, timeout=20)
+    return health if isinstance(health, dict) else {}
+
+
+def llm_chat(
+    messages: list[dict[str, Any]],
+    *,
+    role: str = "text",
+    model: str = "",
+    options: dict[str, Any] | None = None,
+    keep_alive: str = "15m",
+    timeout: float = 240,
+) -> dict[str, Any]:
+    client = desktop_client()
+    body = {
+        "role": role,
+        "priority": "interactive",
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "keep_alive": keep_alive,
+        "options": options or {},
+    }
+    helper = getattr(client, "llm_chat", None)
+    if callable(helper):
+        try:
+            reply = helper(
+                messages,
+                role=role,
+                model=model,
+                options=options,
+                keep_alive=keep_alive,
+                timeout=timeout,
+            )
+            return reply if isinstance(reply, dict) else {}
+        except TypeError:
+            log.info("desktop Client.llm_chat() rejected the request body; posting /llm/chat directly")
+    reply = client.request("POST", "/file-api/llm/chat", json_body=body, timeout=timeout)
+    return reply if isinstance(reply, dict) else {}
+
+
 def whisper_ready() -> tuple[bool, str]:
     try:
         client = desktop_client()
-        health = client.request("GET", "/whisper/health", timeout=5) or {}
+        health = client.request("GET", "/whisper/health", timeout=20) or {}
     except Exception as exc:  # noqa: BLE001
         return False, (
             "MarvinOS Whisper is not ready. Finish MarvinOS Setup, then try again. "

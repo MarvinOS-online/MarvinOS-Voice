@@ -13,10 +13,13 @@ chmod 0755 "${STAGE}"
 
 LIB_DIR="${STAGE}/usr/lib/${PKG_NAME}/voice"
 DEBIAN_DIR="${STAGE}/DEBIAN"
+EXT_DIR="${STAGE}/usr/share/gnome-shell/extensions/voice@marvinos"
 mkdir -p \
   "${LIB_DIR}" \
   "${STAGE}/usr/bin" \
   "${STAGE}/usr/share/applications" \
+  "${STAGE}/etc/xdg/autostart" \
+  "${EXT_DIR}" \
   "${STAGE}/usr/share/doc/${PKG_NAME}" \
   "${DEBIAN_DIR}" \
   "${OUT_DIR}"
@@ -25,9 +28,14 @@ install -m 0644 \
   "${ROOT}/src/voice/__init__.py" \
   "${ROOT}/src/voice/__main__.py" \
   "${ROOT}/src/voice/app.py" \
+  "${ROOT}/src/voice/cli.py" \
   "${ROOT}/src/voice/desktop.py" \
   "${ROOT}/src/voice/dictation.py" \
+  "${ROOT}/src/voice/memo.py" \
+  "${ROOT}/src/voice/output_mute.py" \
+  "${ROOT}/src/voice/paste.py" \
   "${ROOT}/src/voice/recorder.py" \
+  "${ROOT}/src/voice/rewrite.py" \
   "${ROOT}/src/voice/settings.py" \
   "${ROOT}/src/voice/speaker.py" \
   "${ROOT}/src/voice/style.css" \
@@ -47,6 +55,16 @@ sed "s|@EXEC@|/usr/bin/marvinos-voice|" "${ROOT}/data/com.marvinos.Voice.desktop
   > "${STAGE}/usr/share/applications/com.marvinos.Voice.desktop"
 chmod 0644 "${STAGE}/usr/share/applications/com.marvinos.Voice.desktop"
 
+install -m 0644 \
+  "${ROOT}/data/gnome-shell/voice@marvinos/metadata.json" \
+  "${ROOT}/data/gnome-shell/voice@marvinos/extension.js" \
+  "${EXT_DIR}/"
+install -m 0755 "${ROOT}/packaging/marvinos-voice/enable-panel.sh" \
+  "${STAGE}/usr/bin/marvinos-voice-panel"
+sed "s|@EXEC@|/usr/bin/marvinos-voice-panel|" "${ROOT}/data/marvinos-voice-panel.desktop.in" \
+  > "${STAGE}/etc/xdg/autostart/com.marvinos.Voice.Panel.desktop"
+chmod 0644 "${STAGE}/etc/xdg/autostart/com.marvinos.Voice.Panel.desktop"
+
 cat > "${STAGE}/usr/bin/marvinos-voice" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -65,7 +83,7 @@ Architecture: ${ARCH}
 Maintainer: MarvinOS <https://github.com/MarvinOS-online>
 Homepage: https://github.com/MarvinOS-online/MarvinOS-Voice
 Installed-Size: ${INSTALLED_SIZE}
-Depends: marvinos-desktop (>= 2026.12.25.0143), python3, python3-gi, python3-numpy, gir1.2-gtk-4.0, gir1.2-adw-1, pipewire-bin, pulseaudio-utils, alsa-utils, mpv
+Depends: marvinos-desktop (>= 2026.12.25.0231), python3, python3-gi, python3-numpy, gir1.2-gtk-4.0, gir1.2-adw-1, gnome-shell, wmctrl, pipewire-bin, pulseaudio-utils, alsa-utils, mpv
 Description: MarvinOS dictation and clipboard speech
  Dictate with MarvinOS Whisper and copy the words to the clipboard.
  Read clipboard speaks the copied text with the Chat and Files voice.
@@ -77,9 +95,34 @@ set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
 fi
+if command -v gnome-extensions >/dev/null 2>&1; then
+  if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+    uid="$(id -u "${SUDO_USER}")"
+    sudo -u "${SUDO_USER}" -H \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+      gnome-extensions enable voice@marvinos >/dev/null 2>&1 || true
+  fi
+fi
 exit 0
 EOF
 chmod 0755 "${DEBIAN_DIR}/postinst"
+
+cat > "${DEBIAN_DIR}/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v gnome-extensions >/dev/null 2>&1; then
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+      uid="$(id -u "${SUDO_USER}")"
+      sudo -u "${SUDO_USER}" -H \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" \
+        gnome-extensions disable voice@marvinos >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+exit 0
+EOF
+chmod 0755 "${DEBIAN_DIR}/postrm"
 
 find "${STAGE}" -type d -exec chmod 0755 {} \;
 DEB="${OUT_DIR}/${PKG_NAME}_${VERSION}_${ARCH}.deb"

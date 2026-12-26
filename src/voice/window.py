@@ -6,11 +6,17 @@ import logging
 import threading
 import time
 
+from pathlib import Path
+
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from voice.desktop import desktop_client, ensure_desktop_helpers, load_desktop_config, speech_ready, whisper_ready
 from voice.dictation import begin_dictation, end_dictation
-from voice.recorder import Recorder, remove_recording
+from voice.memo import save_outputs_async
+from voice.output_mute import OutputMute
+from voice.paste import PasteTarget, paste_into_target
+from voice.recorder import SAMPLE_RATE, SAMPLE_WIDTH, Recorder, pcm_tail_rms, remove_recording
+from voice.rewrite import Rewriter, model_ready
 from voice.settings import LANGUAGES, Settings
 from voice.speaker import MAX_CHARS, Speaker
 from voice.transcribe import Transcriber
@@ -18,20 +24,66 @@ from voice.transcribe import Transcriber
 log = logging.getLogger(__name__)
 
 MIN_RECORDING_SECONDS = 0.3
+LIVE_TICK_MS = 350
+LIVE_PREVIEW_SECONDS = 0.9
+LIVE_COMMIT_SILENCE = 0.45
+LIVE_SPEECH_RATIO = 2.5
+LIVE_SPEECH_ABS_MIN = 80.0
+LIVE_MIN_BURST_SECONDS = 0.3
+_PREVIEW_SKIP = {"you", "thankyou", "thanksforwatching", "bye", "okay"}
+
+
+def _usable_preview(text: str | None) -> str:
+    cleaned = (text or "").strip()
+    letters = [c for c in cleaned if c.isalpha()]
+    if not cleaned or not letters:
+        return ""
+    ascii_ratio = sum(c.isascii() for c in letters) / len(letters)
+    compact = "".join(c.lower() for c in cleaned if c.isalnum())
+    if ascii_ratio < 0.8 or compact in _PREVIEW_SKIP:
+        return ""
+    return cleaned
 
 
 class VoiceWindow(Adw.ApplicationWindow):
-    def __init__(self, application, settings: Settings, recorder: Recorder, transcriber: Transcriber, speaker: Speaker) -> None:
-        super().__init__(application=application, title="MarvinOS Voice", default_width=440, default_height=640)
+    def __init__(
+        self,
+        application,
+        settings: Settings,
+        recorder: Recorder,
+        transcriber: Transcriber,
+        speaker: Speaker,
+        rewriter: Rewriter,
+    ) -> None:
+        super().__init__(application=application, title="MarvinOS Voice", default_width=440, default_height=800)
         self.settings = settings
         self.recorder = recorder
         self.transcriber = transcriber
         self.speaker = speaker
+        self.rewriter = rewriter
+        self.output_mute = OutputMute()
         self._state = "idle"
+        self._rewrite_kind = "grammar"
+        self._rewrite_queue: list[str] = []
+        self._updating_toggles = False
         self._closed = False
+        self._dismiss_when_done = False
         self._started_at = 0.0
         self._timer_id = 0
+        self._live_id = 0
+        self._live_generation = 0
+        self._live_busy = False
+        self._live_commit = False
+        self._committed_text = ""
+        self._preview_text = ""
+        self._committed_bytes = 0
+        self._live_request_bytes = 0
+        self._quiet_since = 0.0
+        self._rms_hist: list[float] = []
         self._recording_path: str | None = None
+        self._kept_recording: str | None = None
+        self._pending_detected: str | None = None
+        self._paste_target: PasteTarget | None = None
 
         self._build_ui()
         self._add_actions()
@@ -90,6 +142,51 @@ class VoiceWindow(Adw.ApplicationWindow):
         self.read_button.set_hexpand(True)
         self.read_button.connect("clicked", self._on_read_clicked)
 
+        self.grammar_button = Gtk.ToggleButton()
+        self.grammar_button.add_css_class("pill")
+        self.grammar_button.add_css_class("voice-action")
+        self.grammar_button.add_css_class("toggle-action")
+        self.grammar_button.set_hexpand(True)
+        self.grammar_button.connect("toggled", self._on_grammar_toggled)
+        self._set_button(self.grammar_button, "Grammar", "tools-check-spelling-symbolic", None)
+        self.grammar_button.set_tooltip_text("Keep grammar correction on for each dictation")
+
+        self.organize_button = Gtk.ToggleButton()
+        self.organize_button.add_css_class("pill")
+        self.organize_button.add_css_class("voice-action")
+        self.organize_button.add_css_class("toggle-action")
+        self.organize_button.set_hexpand(True)
+        self.organize_button.connect("toggled", self._on_organize_toggled)
+        self._set_button(self.organize_button, "Organize", "format-justify-fill-symbolic", None)
+        self.organize_button.set_tooltip_text("Keep essay organization on for each dictation")
+
+        rewrite_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        rewrite_row.append(self.grammar_button)
+        rewrite_row.append(self.organize_button)
+
+        self.save_recording_button = Gtk.ToggleButton()
+        self.save_recording_button.add_css_class("pill")
+        self.save_recording_button.add_css_class("voice-action")
+        self.save_recording_button.add_css_class("toggle-action")
+        self.save_recording_button.set_hexpand(True)
+        self.save_recording_button.connect("toggled", self._on_save_recording_toggled)
+        self._set_button(self.save_recording_button, "Save recording", "document-save-symbolic", None)
+        self.save_recording_button.set_tooltip_text("Keep saving each finished recording")
+
+        self.save_memo_button = Gtk.ToggleButton()
+        self.save_memo_button.add_css_class("pill")
+        self.save_memo_button.add_css_class("voice-action")
+        self.save_memo_button.add_css_class("toggle-action")
+        self.save_memo_button.set_hexpand(True)
+        self.save_memo_button.connect("toggled", self._on_save_memo_toggled)
+        self._set_button(self.save_memo_button, "Save memo", "text-x-generic-symbolic", None)
+        self.save_memo_button.set_tooltip_text("Keep saving each finished memo with a suggested file name")
+        self._sync_rewrite_toggles()
+
+        save_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        save_row.append(self.save_recording_button)
+        save_row.append(self.save_memo_button)
+
         self.banner = Adw.Banner(title="Finish MarvinOS Setup so dictation can use the local speech service.")
         self.banner.set_revealed(False)
 
@@ -106,7 +203,7 @@ class VoiceWindow(Adw.ApplicationWindow):
 
         self.buffer = Gtk.TextBuffer()
         self.buffer.connect("changed", self._on_buffer_changed)
-        view = Gtk.TextView(
+        self.transcript_view = Gtk.TextView(
             buffer=self.buffer,
             wrap_mode=Gtk.WrapMode.WORD_CHAR,
             editable=True,
@@ -115,8 +212,8 @@ class VoiceWindow(Adw.ApplicationWindow):
             left_margin=12,
             right_margin=12,
         )
-        view.add_css_class("transcript")
-        scrolled = Gtk.ScrolledWindow(vexpand=True, min_content_height=160, child=view)
+        self.transcript_view.add_css_class("transcript")
+        scrolled = Gtk.ScrolledWindow(vexpand=True, min_content_height=160, child=self.transcript_view)
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scrolled.add_css_class("card")
 
@@ -131,6 +228,8 @@ class VoiceWindow(Adw.ApplicationWindow):
         content.append(self.level)
         content.append(self.listen_button)
         content.append(self.read_button)
+        content.append(rewrite_row)
+        content.append(save_row)
         content.append(transcript_header)
         content.append(scrolled)
 
@@ -165,7 +264,7 @@ class VoiceWindow(Adw.ApplicationWindow):
         self._state = state
         self.status.remove_css_class("recording-status")
         self.level.set_visible(state == "recording")
-        self.spinner.set_visible(state == "transcribing")
+        self.spinner.set_visible(state in ("transcribing", "rewriting", "saving"))
 
         if state == "idle":
             self.hero.set_from_icon_name("audio-input-microphone-symbolic")
@@ -186,6 +285,21 @@ class VoiceWindow(Adw.ApplicationWindow):
             self.status.set_text("Transcribing…")
             self._set_button(self.listen_button, "Listen", "audio-input-microphone-symbolic", "suggested-action")
             self._set_button(self.read_button, "Read clipboard", "audio-speakers-symbolic", None)
+        elif state == "rewriting":
+            self.hero.set_from_icon_name("audio-input-microphone-symbolic")
+            if self._rewrite_kind == "organize":
+                self.status.set_text("Organizing…")
+            elif self._rewrite_kind == "saving":
+                self.status.set_text("Saving…")
+            else:
+                self.status.set_text("Checking grammar…")
+            self._set_button(self.listen_button, "Listen", "audio-input-microphone-symbolic", "suggested-action")
+            self._set_button(self.read_button, "Read clipboard", "audio-speakers-symbolic", None)
+        elif state == "saving":
+            self.hero.set_from_icon_name("audio-input-microphone-symbolic")
+            self.status.set_text("Saving…")
+            self._set_button(self.listen_button, "Listen", "audio-input-microphone-symbolic", "suggested-action")
+            self._set_button(self.read_button, "Read clipboard", "audio-speakers-symbolic", None)
         elif state == "speaking":
             self.hero.set_from_icon_name("audio-volume-high-symbolic")
             self.status.set_text("Reading…")
@@ -195,6 +309,9 @@ class VoiceWindow(Adw.ApplicationWindow):
 
         self.listen_button.set_sensitive(state in ("idle", "recording"))
         self.read_button.set_sensitive(state in ("idle", "speaking"))
+        self.transcript_view.set_editable(state == "idle")
+        self.transcript_view.set_cursor_visible(state == "idle")
+        self._refresh_text_actions()
 
     def _set_button(self, button: Gtk.Button, label: str, icon: str, style: str | None) -> None:
         button.set_child(Adw.ButtonContent(label=label, icon_name=icon))
@@ -214,22 +331,33 @@ class VoiceWindow(Adw.ApplicationWindow):
         if not ready:
             self.banner.set_title(detail)
             self.banner.set_revealed(True)
+            self._dismiss_when_done = False
             self._alert("MarvinOS Whisper is not ready", detail)
             return
         begin_dictation()
+        self.output_mute.mute_for_listen()
         try:
             self.recorder.start(self._on_level, self._on_recorder_error)
         except Exception as exc:
             log.exception("microphone failed to start")
+            self.output_mute.restore()
             end_dictation()
+            self._dismiss_when_done = False
             self._alert("Couldn't open the microphone", str(exc))
             self._set_state("idle")
             return
         self._started_at = time.monotonic()
         self.level.set_value(0)
+        self._reset_live_preview()
+        self._drop_kept_recording()
+        self.buffer.set_text("")
+        self.settings.load()
+        self._sync_rewrite_toggles()
         self._set_state("recording")
         if not self._timer_id:
             self._timer_id = GLib.timeout_add(200, self._on_tick)
+        if not self._live_id:
+            self._live_id = GLib.timeout_add(LIVE_TICK_MS, self._on_live_tick)
 
     def _on_tick(self) -> bool:
         if self._state != "recording":
@@ -247,26 +375,134 @@ class VoiceWindow(Adw.ApplicationWindow):
         def show() -> bool:
             if self._closed or self._state != "recording":
                 return False
+            self._stop_live_preview()
             self.recorder.close()
+            self.output_mute.restore()
             end_dictation()
             self._set_state("idle")
+            self._dismiss_when_done = False
             self._alert("Microphone stopped", message)
             return False
 
         GLib.idle_add(show)
 
+    def _reset_live_preview(self) -> None:
+        self._live_generation += 1
+        self._live_busy = False
+        self._live_commit = False
+        self._committed_text = ""
+        self._preview_text = ""
+        self._committed_bytes = 0
+        self._live_request_bytes = 0
+        self._quiet_since = 0.0
+        self._rms_hist = []
+
+    def _stop_live_preview(self) -> None:
+        self._live_generation += 1
+        self._live_busy = False
+        self._live_commit = False
+        if self._live_id:
+            GLib.source_remove(self._live_id)
+            self._live_id = 0
+
+    def _show_live_text(self) -> None:
+        parts = [part for part in (self._committed_text, self._preview_text) if part]
+        self.buffer.set_text(" ".join(parts))
+        end = self.buffer.get_end_iter()
+        self.transcript_view.scroll_to_iter(end, 0.0, False, 0.0, 1.0)
+
+    def _on_live_tick(self) -> bool:
+        if self._state != "recording":
+            self._live_id = 0
+            return False
+        pcm = self.recorder.snapshot_pcm()
+        if not pcm:
+            return True
+        talking = self._speech_active(pcm_tail_rms(pcm))
+        now = time.monotonic()
+        if talking:
+            self._quiet_since = 0.0
+        elif self._quiet_since <= 0.0:
+            self._quiet_since = now
+        open_bytes = max(0, len(pcm) - self._committed_bytes)
+        open_seconds = open_bytes / float(SAMPLE_RATE * SAMPLE_WIDTH)
+        quiet_for = (now - self._quiet_since) if self._quiet_since else 0.0
+        if self._live_busy:
+            return True
+        if talking and open_seconds >= LIVE_PREVIEW_SECONDS:
+            if open_bytes - (self._live_request_bytes - self._committed_bytes) < SAMPLE_RATE * SAMPLE_WIDTH // 2:
+                return True
+            self._start_live_request(commit=False)
+        elif (not talking) and quiet_for >= LIVE_COMMIT_SILENCE and open_seconds >= LIVE_MIN_BURST_SECONDS:
+            self._start_live_request(commit=True)
+        return True
+
+    def _start_live_request(self, *, commit: bool) -> None:
+        wav, seconds = self.recorder.snapshot_wav(self._committed_bytes)
+        if seconds < LIVE_MIN_BURST_SECONDS or not wav:
+            return
+        pcm_len = len(self.recorder.snapshot_pcm())
+        self._live_busy = True
+        self._live_commit = commit
+        self._live_request_bytes = pcm_len
+        generation = self._live_generation
+        self.transcriber.preview(
+            wav,
+            self.settings.language,
+            lambda text, error, gen=generation, commit_now=commit, offset=pcm_len: self._on_live_preview(
+                gen, commit_now, offset, text, error
+            ),
+        )
+
+    def _on_live_preview(
+        self,
+        generation: int,
+        commit: bool,
+        offset: int,
+        text: str,
+        error: str | None,
+    ) -> None:
+        if generation != self._live_generation:
+            return
+        self._live_busy = False
+        if self._closed or self._state != "recording":
+            return
+        if error:
+            return
+        cleaned = _usable_preview(text)
+        if commit:
+            if cleaned:
+                self._committed_text = " ".join(
+                    part for part in (self._committed_text, cleaned) if part
+                )
+            self._preview_text = ""
+            self._committed_bytes = offset
+        elif cleaned:
+            self._preview_text = cleaned
+        self._show_live_text()
+
+    def _speech_active(self, rms: float) -> bool:
+        self._rms_hist.append(rms)
+        self._rms_hist = self._rms_hist[-12:]
+        ordered = sorted(self._rms_hist)
+        floor = ordered[max(0, len(ordered) // 4)]
+        return rms >= max(floor * LIVE_SPEECH_RATIO, LIVE_SPEECH_ABS_MIN)
+
     def _finish_recording(self) -> None:
+        self._stop_live_preview()
         path, seconds = self.recorder.stop()
+        self.output_mute.restore()
         self._recording_path = path
         if path is None or seconds < MIN_RECORDING_SECONDS:
             remove_recording(path)
             self._recording_path = None
             end_dictation()
             self._set_state("idle")
+            self._dismiss_when_done = False
             self._toast("That recording was too short.")
             return
         self._set_state("transcribing")
-        self.settings.load()
+        self._capture_toggle_state()
         self.transcriber.transcribe(
             path,
             self.settings.language,
@@ -274,24 +510,37 @@ class VoiceWindow(Adw.ApplicationWindow):
         )
 
     def _on_transcribed(self, text: str, detected: str | None, error: str | None) -> None:
-        remove_recording(self._recording_path)
+        recording_path = self._recording_path
         self._recording_path = None
         end_dictation()
         if self._closed or self._state != "transcribing":
+            remove_recording(recording_path)
             return
+        self._keep_recording(recording_path)
         self._set_state("idle")
         if error:
+            self._dismiss_when_done = False
             self._alert("Couldn't transcribe", error)
+            if self.settings.save_recording:
+                self._begin_save(recording_only=True)
+            else:
+                self._drop_kept_recording()
             return
         if not text:
+            self._dismiss_when_done = False
             self._toast("Didn't catch any speech.")
+            if self.settings.save_recording:
+                self._begin_save(recording_only=True)
+            else:
+                self._drop_kept_recording()
             return
         self.buffer.set_text(text)
         self._copy_to_clipboard(text)
-        if detected:
-            self._toast(f"Copied to clipboard · {detected}")
-        else:
-            self._toast("Copied to clipboard")
+        self._pending_detected = detected
+        if self.settings.grammar or self.settings.organize:
+            self._run_enabled_rewrites()
+            return
+        self._after_text_ready()
 
     def _on_read_clicked(self, *_args) -> None:
         if self._state == "speaking":
@@ -349,8 +598,220 @@ class VoiceWindow(Adw.ApplicationWindow):
         self._copy_to_clipboard(text)
         self._toast("Copied to clipboard")
 
+    def _sync_rewrite_toggles(self) -> None:
+        self._updating_toggles = True
+        self.grammar_button.set_active(self.settings.grammar)
+        self.organize_button.set_active(self.settings.organize)
+        self.save_recording_button.set_active(self.settings.save_recording)
+        self.save_memo_button.set_active(self.settings.save_memo)
+        self._updating_toggles = False
+
+    def _on_grammar_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._updating_toggles:
+            return
+        self.settings.grammar = button.get_active()
+        self.settings.save()
+        if button.get_active():
+            self._apply_toggle_now()
+
+    def _on_organize_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._updating_toggles:
+            return
+        self.settings.organize = button.get_active()
+        self.settings.save()
+        if button.get_active():
+            self._apply_toggle_now()
+
+    def _on_save_recording_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._updating_toggles:
+            return
+        self.settings.save_recording = button.get_active()
+        self.settings.save()
+        if button.get_active():
+            self._apply_save_now(recording_only=not self.settings.save_memo)
+
+    def _on_save_memo_toggled(self, button: Gtk.ToggleButton) -> None:
+        if self._updating_toggles:
+            return
+        self.settings.save_memo = button.get_active()
+        self.settings.save()
+        if button.get_active():
+            self._apply_save_now()
+
+    def _apply_save_now(self, recording_only: bool = False) -> None:
+        if self._state != "idle":
+            return
+        if recording_only:
+            if not self._kept_recording:
+                self._toast("There's no recording to save yet.")
+                return
+            self._begin_save(recording_only=True)
+            return
+        if not self._transcript_text() and not (self.settings.save_recording and self._kept_recording):
+            return
+        self._begin_save()
+
+    def _apply_toggle_now(self) -> None:
+        if self._state != "idle" or not self._transcript_text():
+            return
+        self._run_enabled_rewrites()
+
+    def _run_enabled_rewrites(self) -> None:
+        queue: list[str] = []
+        if self.settings.grammar:
+            queue.append("grammar")
+        if self.settings.organize:
+            queue.append("organize")
+        self._start_rewrite_queue(queue)
+
+    def _start_rewrite_queue(self, queue: list[str]) -> None:
+        self._rewrite_queue = list(queue)
+        self._run_next_rewrite()
+
+    def _run_next_rewrite(self) -> None:
+        if not self._rewrite_queue:
+            return
+        if self._state not in ("idle", "rewriting"):
+            self._rewrite_queue = []
+            return
+        text = self._transcript_text()
+        if not text:
+            self._rewrite_queue = []
+            return
+        ready, detail = model_ready()
+        if not ready:
+            self._rewrite_queue = []
+            self._dismiss_when_done = False
+            self.banner.set_title(detail)
+            self.banner.set_revealed(True)
+            self._alert("MarvinOS AI is not ready", detail)
+            return
+        kind = self._rewrite_queue.pop(0)
+        self._rewrite_kind = kind
+        self._set_state("rewriting")
+        if kind == "organize":
+            self.rewriter.organize(text, self._on_rewritten)
+        else:
+            self.rewriter.grammar(text, self._on_rewritten)
+
+    def _on_rewritten(self, text: str, error: str | None) -> None:
+        if self._closed or self._state != "rewriting":
+            return
+        kind = self._rewrite_kind
+        if error:
+            self._rewrite_queue = []
+            self._set_state("idle")
+            self._dismiss_when_done = False
+            self._alert("Couldn't rewrite the transcript", error)
+            return
+        self.buffer.set_text(text)
+        self._copy_to_clipboard(text)
+        if self._rewrite_queue:
+            self._run_next_rewrite()
+            return
+        self._set_state("idle")
+        if kind == "organize":
+            self._toast("Organized into an essay · copied")
+        else:
+            self._toast("Grammar corrected · copied")
+        self._after_text_ready()
+
+    def _after_text_ready(self) -> None:
+        if self.settings.save_memo or self.settings.save_recording:
+            self._begin_save()
+            return
+        detected = self._pending_detected
+        self._pending_detected = None
+        if detected:
+            self._toast(f"Copied to clipboard · {detected}")
+        else:
+            self._toast("Copied to clipboard")
+        self._drop_kept_recording()
+        self._dismiss_after_copy()
+
+    def _begin_save(self, recording_only: bool = False) -> None:
+        save_memo = self.settings.save_memo and not recording_only
+        save_recording = self.settings.save_recording
+        if not save_memo and not save_recording:
+            self._drop_kept_recording()
+            self._dismiss_after_copy()
+            return
+        text = "" if recording_only else self._transcript_text()
+        if save_memo and not text:
+            self._toast("There's no memo text to save.")
+            if not save_recording:
+                return
+            save_memo = False
+        if save_recording and not self._kept_recording:
+            if save_memo:
+                self._toast("There's no recording to save.")
+            else:
+                self._toast("There's no recording to save yet.")
+                return
+            save_recording = False
+            if not save_memo:
+                return
+        self._set_state("saving")
+        save_outputs_async(
+            text=text,
+            recording_path=self._kept_recording,
+            save_memo=save_memo,
+            save_recording=save_recording,
+            on_done=self._on_saved,
+        )
+
+    def _on_saved(self, saved: dict[str, str], error: str | None) -> None:
+        if self._closed:
+            return
+        self._set_state("idle")
+        if error:
+            self._dismiss_when_done = False
+            self._alert("Couldn't save", error)
+            return
+        parts = []
+        if saved.get("memo"):
+            parts.append(Path(saved["memo"]).name)
+        if saved.get("recording"):
+            parts.append(Path(saved["recording"]).name)
+        folder = saved.get("directory") or ""
+        label = " and ".join(parts) if parts else "files"
+        self._toast(f"Saved {label}")
+        if folder:
+            log.info("saved voice outputs in %s", folder)
+        self._pending_detected = None
+        self._drop_kept_recording()
+        self._dismiss_after_copy()
+
+    def _keep_recording(self, path: str | None) -> None:
+        self._drop_kept_recording()
+        if path and Path(path).is_file():
+            self._kept_recording = path
+            return
+        remove_recording(path)
+
+    def _drop_kept_recording(self) -> None:
+        remove_recording(self._kept_recording)
+        self._kept_recording = None
+
     def _on_buffer_changed(self, buffer: Gtk.TextBuffer) -> None:
-        self.copy_button.set_sensitive(bool(self._transcript_text()))
+        self._refresh_text_actions()
+
+    def _refresh_text_actions(self) -> None:
+        has_text = bool(self._transcript_text())
+        self.copy_button.set_sensitive(has_text)
+        toggle_ok = self._state in ("idle", "recording")
+        self.grammar_button.set_sensitive(toggle_ok)
+        self.organize_button.set_sensitive(toggle_ok)
+        self.save_recording_button.set_sensitive(toggle_ok)
+        self.save_memo_button.set_sensitive(toggle_ok)
+
+    def _capture_toggle_state(self) -> None:
+        self.settings.load()
+        self.settings.grammar = self.grammar_button.get_active()
+        self.settings.organize = self.organize_button.get_active()
+        self.settings.save_recording = self.save_recording_button.get_active()
+        self.settings.save_memo = self.save_memo_button.get_active()
+        self.settings.save()
 
     def _transcript_text(self) -> str:
         start, end = self.buffer.get_bounds()
@@ -443,11 +904,91 @@ class VoiceWindow(Adw.ApplicationWindow):
         dialog.set_close_response("ok")
         dialog.present(self)
 
+    def remember_paste_target_if_starting(self, options, target: PasteTarget | None) -> None:
+        starting = (options.listen or options.toggle) and self._state != "recording"
+        if not starting:
+            return
+        self._paste_target = target
+        if self._paste_target:
+            log.info(
+                "will paste into window 0x%x (%s)",
+                self._paste_target.xid,
+                self._paste_target.wm_class,
+            )
+        else:
+            log.info("no previous window to paste into")
+
+    def apply_cli(self, options) -> None:
+        previous_grammar = self.grammar_button.get_active()
+        previous_organize = self.organize_button.get_active()
+        previous_save_recording = self.save_recording_button.get_active()
+        previous_save_memo = self.save_memo_button.get_active()
+        changed = False
+        if options.grammar is not None and options.grammar != self.settings.grammar:
+            self.settings.grammar = options.grammar
+            changed = True
+        if options.organize is not None and options.organize != self.settings.organize:
+            self.settings.organize = options.organize
+            changed = True
+        if options.save_recording is not None and options.save_recording != self.settings.save_recording:
+            self.settings.save_recording = options.save_recording
+            changed = True
+        if options.save_memo is not None and options.save_memo != self.settings.save_memo:
+            self.settings.save_memo = options.save_memo
+            changed = True
+        if options.language is not None and options.language != self.settings.language:
+            self.settings.language = options.language
+            changed = True
+        if changed:
+            self.settings.save()
+        self._sync_rewrite_toggles()
+        turned_on = (self.settings.grammar and not previous_grammar) or (
+            self.settings.organize and not previous_organize
+        )
+        if turned_on:
+            self._apply_toggle_now()
+        save_turned_on = (self.settings.save_recording and not previous_save_recording) or (
+            self.settings.save_memo and not previous_save_memo
+        )
+        if save_turned_on:
+            self._apply_save_now(recording_only=self.settings.save_recording and not self.settings.save_memo)
+        if options.preferences:
+            self._open_preferences()
+        if options.voice:
+            self._open_voice_prefs()
+        if options.dismiss_when_done or options.listen:
+            self._dismiss_when_done = True
+        if options.stop and self._state == "recording":
+            self._finish_recording()
+        elif options.toggle:
+            self._on_listen_clicked()
+        elif options.listen:
+            self._on_listen_clicked()
+        elif options.read and self._state == "idle":
+            self._on_read_clicked()
+
+    def _dismiss_after_copy(self) -> None:
+        target = self._paste_target
+        self._paste_target = None
+        saving = self.settings.save_recording or self.settings.save_memo
+        if target is not None and self._transcript_text() and not saving:
+            paste_into_target(target)
+        if not self._dismiss_when_done or self._closed:
+            return
+        self._dismiss_when_done = False
+        self.minimize()
+
+    def restore_output(self) -> None:
+        self.output_mute.restore()
+
     def _on_close(self, _window) -> bool:
         self._closed = True
+        self._stop_live_preview()
         self.speaker.stop()
         self.recorder.close()
+        self.output_mute.restore()
         remove_recording(self._recording_path)
         self._recording_path = None
+        self._drop_kept_recording()
         end_dictation()
         return False

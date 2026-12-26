@@ -1,0 +1,8 @@
+{
+  "uuid": "voice@marvinos",
+  "name": "MarvinOS Voice",
+  "description": "Top bar button that presses MarvinOS Voice Listen.",
+  "version": 2,
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "url": "https://github.com/MarvinOS-online/MarvinOS-Voice"
+}

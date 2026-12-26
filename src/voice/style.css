@@ -13,3 +13,8 @@
 .recording-status {
   color: @destructive_color;
 }
+
+.toggle-action:checked {
+  background: @accent_bg_color;
+  color: @accent_fg_color;
+}

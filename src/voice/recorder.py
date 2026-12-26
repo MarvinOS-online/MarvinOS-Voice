@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import io
 import logging
 import math
 import os
@@ -13,7 +14,6 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
 import wave
 from pathlib import Path
 
@@ -94,6 +94,24 @@ class Recorder:
         self._stop_level.clear()
         self._level_thread = threading.Thread(target=self._watch_level, daemon=True)
         self._level_thread.start()
+
+    def snapshot_pcm(self) -> bytes:
+        """Return PCM captured so far. The WAV header is stale until Stop."""
+        path = self._path
+        if not path:
+            return b""
+        return _read_growing_pcm(path)
+
+    def snapshot_wav(self, start: int = 0) -> tuple[bytes, float]:
+        """Wrap captured PCM from byte offset ``start`` as a 16 kHz mono WAV."""
+        pcm = self.snapshot_pcm()
+        start = max(0, min(int(start), len(pcm)))
+        start -= start % SAMPLE_WIDTH
+        chunk = pcm[start:]
+        seconds = len(chunk) / float(SAMPLE_RATE * SAMPLE_WIDTH) if chunk else 0.0
+        if not chunk:
+            return b"", 0.0
+        return pcm_to_wav(chunk), seconds
 
     def stop(self) -> tuple[str | None, float]:
         """Stop recording and return ``(wav_path, seconds)``."""
@@ -213,17 +231,47 @@ def _echo_cancel_source() -> str | None:
     return None
 
 
-def _wav_tail_level(path: str) -> float:
+def pcm_to_wav(pcm: bytes, rate: int = SAMPLE_RATE) -> bytes:
+    handle = io.BytesIO()
+    with wave.open(handle, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(SAMPLE_WIDTH)
+        wav.setframerate(rate)
+        wav.writeframes(pcm)
+    return handle.getvalue()
+
+
+def _read_growing_pcm(path: str) -> bytes:
     # pw-record updates the WAV payload while the header sizes stay stale until
     # close, so read raw PCM after the canonical 44-byte header.
     try:
         payload = Path(path).read_bytes()
     except OSError:
-        return 0.0
+        return b""
     if len(payload) <= 44:
-        return 0.0
+        return b""
     pcm = payload[44:]
-    usable = pcm[: len(pcm) - (len(pcm) % 2)]
+    return pcm[: len(pcm) - (len(pcm) % SAMPLE_WIDTH)]
+
+
+def pcm_tail_rms(pcm: bytes, seconds: float = 0.4) -> float:
+    take = int(SAMPLE_RATE * seconds) * SAMPLE_WIDTH
+    tail = pcm[-take:] if take else pcm
+    if len(tail) < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(tail[: len(tail) - (len(tail) % 2)])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    mean_square = sum(sample * sample for sample in samples) / len(samples)
+    return math.sqrt(mean_square)
+
+
+def _wav_tail_level(path: str) -> float:
+    pcm = _read_growing_pcm(path)
+    usable = pcm
     take = SAMPLE_RATE // 4 * SAMPLE_WIDTH
     usable = usable[-take:]
     if len(usable) < 2:
