@@ -31,6 +31,7 @@ install -m 0644 \
   "${ROOT}/src/voice/cli.py" \
   "${ROOT}/src/voice/desktop.py" \
   "${ROOT}/src/voice/dictation.py" \
+  "${ROOT}/src/voice/gpu_session.py" \
   "${ROOT}/src/voice/memo.py" \
   "${ROOT}/src/voice/output_mute.py" \
   "${ROOT}/src/voice/paste.py" \
@@ -44,6 +45,9 @@ install -m 0644 \
   "${LIB_DIR}/"
 mkdir -p "${LIB_DIR}/icons"
 cp -a "${ROOT}/src/voice/icons/." "${LIB_DIR}/icons/"
+mkdir -p "${STAGE}/usr/share/icons/hicolor/512x512/apps"
+install -m 0644 "${ROOT}/src/voice/icons/marvinos-voice.png" \
+  "${STAGE}/usr/share/icons/hicolor/512x512/apps/marvinos-voice.png"
 
 install -m 0644 "${ROOT}/LICENSE" "${STAGE}/usr/share/doc/${PKG_NAME}/copyright"
 install -m 0644 "${ROOT}/AS-IS.txt" "${STAGE}/usr/share/doc/${PKG_NAME}/AS-IS.txt"
@@ -83,7 +87,7 @@ Architecture: ${ARCH}
 Maintainer: MarvinOS <https://github.com/MarvinOS-online>
 Homepage: https://github.com/MarvinOS-online/MarvinOS-Voice
 Installed-Size: ${INSTALLED_SIZE}
-Depends: marvinos-desktop (>= 2026.12.25.0231), python3, python3-gi, python3-numpy, gir1.2-gtk-4.0, gir1.2-adw-1, gnome-shell, wmctrl, pipewire-bin, pulseaudio-utils, alsa-utils, mpv
+Depends: marvinos-desktop (>= 2026.12.26.2053), python3, python3-gi, python3-numpy, gir1.2-gtk-4.0, gir1.2-adw-1, gnome-shell, wmctrl, pipewire-bin, pulseaudio-utils, alsa-utils, mpv
 Description: MarvinOS dictation and clipboard speech
  Dictate with MarvinOS Whisper and copy the words to the clipboard.
  Read clipboard speaks the copied text with the Chat and Files voice.
@@ -94,6 +98,9 @@ cat > "${DEBIAN_DIR}/postinst" <<'EOF'
 set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q /usr/share/icons/hicolor || true
 fi
 if command -v gnome-extensions >/dev/null 2>&1; then
   if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
@@ -111,6 +118,9 @@ cat > "${DEBIAN_DIR}/postrm" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q /usr/share/icons/hicolor || true
+  fi
   if command -v gnome-extensions >/dev/null 2>&1; then
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
       uid="$(id -u "${SUDO_USER}")"

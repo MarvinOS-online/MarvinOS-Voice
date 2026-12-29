@@ -97,7 +97,7 @@ class VoiceApplication(Adw.Application):
         window = self.props.active_window
         dialog = Adw.AboutDialog(
             application_name="MarvinOS Voice",
-            application_icon="audio-input-microphone",
+            application_icon="marvinos-voice",
             version=__version__,
             comments=(
                 "Press Listen, speak, then Stop. MarvinOS Voice transcribes the recording "

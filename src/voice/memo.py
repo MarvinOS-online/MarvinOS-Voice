@@ -79,6 +79,9 @@ def suggest_stem(text: str) -> str:
     ready, _detail = model_ready()
     if not ready:
         return fallback
+    from voice.gpu_session import ensure_held
+
+    ensure_held("save")
     try:
         data = llm_chat(
             [

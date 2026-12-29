@@ -2,7 +2,7 @@
 Name=MarvinOS Voice
 Comment=Dictate to the clipboard and read the clipboard aloud
 Exec=@EXEC@
-Icon=audio-input-microphone
+Icon=marvinos-voice
 Terminal=false
 Type=Application
 Categories=Utility;AudioVideo;Audio;

@@ -29,7 +29,7 @@ def ensure_desktop_helpers() -> Path:
             return directory
     raise RuntimeError(
         "MarvinOS desktop helpers are missing. Install marvinos-desktop "
-        "2026.12.25.0231 or newer, then run marvinos-setup."
+        "2026.12.26.2053 or newer, then run marvinos-setup."
     )
 
 
@@ -44,7 +44,13 @@ def desktop_client():
     ensure_desktop_helpers()
     from net import Client
 
-    return Client.from_config(load_desktop_config())
+    client = Client.from_config(load_desktop_config())
+    from voice.gpu_session import current_lease
+
+    lease_id = current_lease()
+    if lease_id and hasattr(client, "gpu_lease"):
+        client.gpu_lease = lease_id
+    return client
 
 
 def llm_health(role: str = "text") -> dict[str, Any]:

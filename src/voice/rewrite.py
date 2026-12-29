@@ -10,6 +10,7 @@ from typing import Any
 from gi.repository import GLib
 
 from voice.desktop import llm_chat, llm_health
+from voice.gpu_session import coding_hold_active, ensure_held
 
 log = logging.getLogger(__name__)
 
@@ -102,6 +103,9 @@ def rewrite_text(
     source = (text or "").strip()
     if not source:
         raise RuntimeError("There's nothing to rewrite.")
+    if coding_hold_active():
+        raise RuntimeError("Grammar and Organize are unavailable while the coding agent is using the GPU.")
+    ensure_held("rewrite")
     ready, detail = model_ready()
     if not ready:
         raise RuntimeError(detail)
